@@ -13,6 +13,8 @@
 **/
 
 #include <AmlNodeDefines.h>
+
+#include <Library/MemoryAllocationLib.h>
 #include <CodeGen/AmlResourceDataCodeGen.h>
 
 #include <AmlCoreInterface.h>
@@ -1337,8 +1339,9 @@ AmlCodeGenRdInterrupt (
   EFI_STATUS  Status;
 
   AML_DATA_NODE                           *RdNode;
-  EFI_ACPI_EXTENDED_INTERRUPT_DESCRIPTOR  RdInterrupt;
+  EFI_ACPI_EXTENDED_INTERRUPT_DESCRIPTOR  *RdInterrupt;
   UINT32                                  *FirstInterrupt;
+  UINTN                                   RdInterruptSize;
 
   if ((IrqList == NULL) ||
       (IrqCount == 0)   ||
@@ -1348,32 +1351,55 @@ AmlCodeGenRdInterrupt (
     return EFI_INVALID_PARAMETER;
   }
 
+  //
+  // The Extended Interrupt descriptor is variable length (ACPI 6.4 s6.4.3.6):
+  // it carries InterruptTableLength vectors, but
+  // EFI_ACPI_EXTENDED_INTERRUPT_DESCRIPTOR declares InterruptNumber[1] because
+  // C cannot otherwise spell the flexible tail. The descriptor must therefore
+  // be sized for IrqCount vectors and allocated, never built on the stack.
+  //
+  // Previously this function did neither: it declared the fixed struct as a
+  // local, copied 4 * IrqCount bytes into a 4-byte field, and created the node
+  // with sizeof(struct). Any IrqCount > 1 overran the caller's stack by
+  // 4 * (IrqCount - 1) bytes AND emitted a descriptor truncated to one vector.
+  //
+  RdInterruptSize = sizeof (EFI_ACPI_EXTENDED_INTERRUPT_DESCRIPTOR) +
+                    ((UINTN)(IrqCount - 1) * sizeof (UINT32));
+
+  RdInterrupt = AllocateZeroPool (RdInterruptSize);
+  if (RdInterrupt == NULL) {
+    ASSERT (0);
+    return EFI_OUT_OF_RESOURCES;
+  }
+
   // Header
-  RdInterrupt.Header.Header.Bits.Name =
+  RdInterrupt->Header.Header.Bits.Name =
     ACPI_LARGE_EXTENDED_IRQ_DESCRIPTOR_NAME;
-  RdInterrupt.Header.Header.Bits.Type = ACPI_LARGE_ITEM_FLAG;
-  RdInterrupt.Header.Length           = sizeof (EFI_ACPI_EXTENDED_INTERRUPT_DESCRIPTOR) -
-                                        sizeof (ACPI_LARGE_RESOURCE_HEADER);
+  RdInterrupt->Header.Header.Bits.Type = ACPI_LARGE_ITEM_FLAG;
+  RdInterrupt->Header.Length           = (UINT16)(RdInterruptSize -
+                                                  sizeof (ACPI_LARGE_RESOURCE_HEADER));
 
   // Body
-  RdInterrupt.InterruptVectorFlags = (ResourceConsumer ? BIT0 : 0) |
-                                     (EdgeTriggered ? BIT1 : 0)    |
-                                     (ActiveLow ? BIT2 : 0)        |
-                                     (Shared ? BIT3 : 0);
-  RdInterrupt.InterruptTableLength = IrqCount;
+  RdInterrupt->InterruptVectorFlags = (ResourceConsumer ? BIT0 : 0) |
+                                      (EdgeTriggered ? BIT1 : 0)    |
+                                      (ActiveLow ? BIT2 : 0)        |
+                                      (Shared ? BIT3 : 0);
+  RdInterrupt->InterruptTableLength = IrqCount;
 
   // Get the address of the first interrupt field.
-  FirstInterrupt = RdInterrupt.InterruptNumber;
+  FirstInterrupt = RdInterrupt->InterruptNumber;
 
   // Copy the list of interrupts.
   CopyMem (FirstInterrupt, IrqList, (sizeof (UINT32) * IrqCount));
 
   Status = AmlCreateDataNode (
              EAmlNodeDataTypeResourceData,
-             (UINT8 *)&RdInterrupt,
-             sizeof (EFI_ACPI_EXTENDED_INTERRUPT_DESCRIPTOR),
+             (UINT8 *)RdInterrupt,
+             RdInterruptSize,
              &RdNode
              );
+  // AmlCreateDataNode copies the buffer, so it is ours to release either way.
+  FreePool (RdInterrupt);
   if (EFI_ERROR (Status)) {
     ASSERT (0);
     return Status;
